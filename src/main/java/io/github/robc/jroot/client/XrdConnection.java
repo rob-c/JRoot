@@ -8,6 +8,7 @@ import java.io.InputStream;
 import java.io.OutputStream;
 import java.net.InetSocketAddress;
 import java.net.Socket;
+import java.nio.ByteBuffer;
 import java.time.Duration;
 import java.util.LinkedHashMap;
 import java.util.List;
@@ -17,6 +18,7 @@ import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.zip.CRC32C;
 
 import javax.net.ssl.SSLParameters;
@@ -96,6 +98,8 @@ public final class XrdConnection implements Closeable {
     private volatile boolean closed;
     private volatile boolean closing;
     private volatile XrdException failure;
+    private volatile long lastActivity = System.nanoTime();
+    private final AtomicInteger openFiles = new AtomicInteger();
     private int nextSid = FIRST_SID;
 
     private ProtocolInfo protocol = ProtocolInfo.NONE;
@@ -364,6 +368,201 @@ public final class XrdConnection implements Closeable {
         return request(-1, request, timeout);
     }
 
+    /**
+     * Where the body of one reply goes when it is not going into an array.
+     *
+     * <p>A {@code kXR_read} answers with exactly the bytes that were asked
+     * for, and a {@code kXR_readv} with its elements back to back, so a
+     * caller that wants the bytes in memory it already has — a cache
+     * filling a block, a proxy relaying a range — can take them off the
+     * socket itself instead of being handed a fresh array and copying out of
+     * it. {@link #requestInto} is the way to ask; the sink is called on the
+     * connection's reader thread, exactly once per reply, before the caller
+     * is told the request finished.
+     */
+    public interface BulkSink {
+
+        /**
+         * Read exactly {@code length} bytes of body from {@code source} into
+         * wherever the caller wants them. Throwing fails the request and the
+         * connection, which is the only honest answer to a body that could
+         * not be placed where it belongs.
+         */
+        void fill(InputStream source, int length) throws IOException;
+
+        /**
+         * Read {@code length} bytes into {@code destination} from its current
+         * position, advancing it. The building block every sink is written
+         * out of: a {@code kXR_read} body is one call to this, a
+         * {@code kXR_readv} body is a 16-byte element header and then one.
+         *
+         * <p>A heap buffer is filled in place, through its own array. A direct
+         * buffer cannot be — a socket read through an {@code InputStream} only
+         * ever hands bytes to an array — so it is filled through an 8 KiB
+         * scratch buffer instead. The saving is the same either way: no array
+         * of the block's size, and nothing read twice.
+         */
+        static void fill(InputStream source, ByteBuffer destination, int length)
+                throws IOException {
+            if (destination.hasArray()) {
+                int read = 0;
+                int base = destination.arrayOffset() + destination.position();
+                while (read < length) {
+                    int n = source.read(destination.array(), base + read, length - read);
+                    if (n < 0) {
+                        throw new java.io.EOFException("the server closed the connection");
+                    }
+                    read += n;
+                }
+                destination.position(destination.position() + length);
+                return;
+            }
+            byte[] scratch = new byte[Math.min(8 << 10, length)];
+            int read = 0;
+            while (read < length) {
+                int n = source.read(scratch, 0, Math.min(scratch.length, length - read));
+                if (n < 0) {
+                    throw new java.io.EOFException("the server closed the connection");
+                }
+                destination.put(scratch, 0, n);
+                read += n;
+            }
+        }
+
+        /** Read exactly {@code length} bytes into a new array. */
+        static byte[] read(InputStream source, int length) throws IOException {
+            byte[] out = new byte[length];
+            int read = 0;
+            while (read < length) {
+                int n = source.read(out, read, length - read);
+                if (n < 0) {
+                    throw new java.io.EOFException("the server closed the connection");
+                }
+                read += n;
+            }
+            return out;
+        }
+    }
+
+    /**
+     * Send {@code request} and read its body through {@code sink} rather than
+     * into a byte array, then wait for it to finish.
+     *
+     * <p>The reply is expected in one frame, which is what every server this
+     * has been pointed at does for a read. A reply that arrives in pieces is
+     * still delivered — the earlier pieces are buffered and the sink is
+     * handed the whole body from memory — so a sink is never handed a
+     * fragment of a response and never finishes with part of one placed
+     * somewhere else.
+     *
+     * <p>If this throws, what reached the sink is undefined and the caller
+     * should discard it: a short read is reported as an exception, never as a
+     * shorter body.
+     */
+    public void requestInto(XrdRequest request, BulkSink sink) {
+        Stream stream = newStream(request);
+        stream.sink = sink;
+        try {
+            transmit(stream.id, request);
+            ServerResponse response = await(stream, config.requestTimeout());
+            if (response.status() == XrdConst.kXR_wait) {
+                WaitInfo wait = Responses.parseWait(response.data());
+                throw new XrdServerException(XrdConst.kXR_ServerError, url.host()
+                        + " asked for " + wait.seconds() + "s before serving a bulk read");
+            }
+        } finally {
+            streams.remove(stream.id);
+        }
+    }
+
+    /**
+     * Send {@code request} and hand back its reply as a future, rather than
+     * waiting for it here.
+     *
+     * <p>The reply is the raw one: {@code kXR_wait} is the caller's to act on,
+     * because sitting it out is a scheduling decision and the caller is the
+     * only one who knows whether it has a thread to spare. Everything else is
+     * folded the way {@link #request} folds it — partial responses
+     * accumulated, attention messages unwrapped, errors and redirects
+     * delivered as {@link XrdServerException} and {@link XrdRedirectException}
+     * — and there is no timeout, so a caller that wants one combines this with
+     * {@link CompletableFuture#orTimeout} or takes the timed overload.
+     *
+     * <p>The stream id is released when the future completes, so a caller that
+     * abandons the future without completing it keeps a slot. That is the one
+     * reason the timed overload exists.
+     */
+    public CompletableFuture<ServerResponse> submit(XrdRequest request) {
+        Stream stream = newStream(request);
+        try {
+            transmit(stream.id, request);
+        } catch (RuntimeException e) {
+            streams.remove(stream.id);
+            throw e;
+        }
+        return stream.future.whenComplete((response, failure) -> streams.remove(stream.id));
+    }
+
+    /**
+     * The same, with the caller's deadline attached: if nothing has answered
+     * in {@code timeout} the future fails and the stream id goes back.
+     */
+    public CompletableFuture<ServerResponse> submit(XrdRequest request, Duration timeout) {
+        CompletableFuture<ServerResponse> replied = submit(request);
+        CompletableFuture<ServerResponse> bounded = new CompletableFuture<>();
+        replied.whenComplete((response, failure) -> {
+            if (failure != null) {
+                bounded.completeExceptionally(failure);
+            } else {
+                bounded.complete(response);
+            }
+        });
+        CompletableFuture.delayedExecutor(timeout.toMillis(), TimeUnit.MILLISECONDS).execute(() ->
+                bounded.completeExceptionally(new XrdConnectionException(
+                        url.host() + " did not answer within " + timeout)));
+        return bounded;
+    }
+
+    /**
+     * Requests waiting for a reply. What a pool looks at to decide whether a
+     * connection has room for one more.
+     */
+    public int inFlight() {
+        return streams.size();
+    }
+
+    /**
+     * Files open through this connection. A handle belongs to the session
+     * that granted it, so a file is a lasting load on one socket in a way a
+     * request is not — which is what a pool must spread when a service holds
+     * hundreds of them open.
+     */
+    public int openFiles() {
+        return openFiles.get();
+    }
+
+    /** One more file open through this session. */
+    void fileOpened() {
+        openFiles.incrementAndGet();
+    }
+
+    /** One fewer, whether it was closed or lost with the session. */
+    void fileClosed() {
+        openFiles.updateAndGet(count -> Math.max(0, count - 1));
+    }
+
+    /**
+     * Nanoseconds since anything last happened on this connection, or zero
+     * while a request is in flight. What a pool looks at to decide that a
+     * connection has been kept open long enough.
+     */
+    public long idleNanos() {
+        if (!streams.isEmpty()) {
+            return 0;
+        }
+        return System.nanoTime() - lastActivity;
+    }
+
     private ServerResponse request(int fixedSid, XrdRequest request, Duration timeout) {
         long deadline = System.nanoTime() + timeout.toNanos();
         while (true) {
@@ -392,7 +591,7 @@ public final class XrdConnection implements Closeable {
     }
 
     private ServerResponse sendMultiplexed(XrdRequest request, Duration timeout) {
-        Stream stream = newStream();
+        Stream stream = newStream(request);
         try {
             transmit(stream.id, request);
             return await(stream, timeout);
@@ -439,6 +638,7 @@ public final class XrdConnection implements Closeable {
      * interleaved with another thread's.
      */
     private void transmit(int sid, XrdRequest request) {
+        lastActivity = System.nanoTime();
         Trace.dump(Trace.XROOTD, "%s: -> %s sid=%d", url.serverKey(),
                 XrdConst.requestName(request.opcode()), sid);
         DataPath path = pathFor(request);
@@ -493,7 +693,7 @@ public final class XrdConnection implements Closeable {
         }
     }
 
-    private synchronized Stream newStream() {
+    private synchronized Stream newStream(XrdRequest request) {
         if (!isOpen()) {
             throw failure != null ? failure
                     : new XrdConnectionException("the connection to " + url.host() + " is closed");
@@ -503,11 +703,30 @@ public final class XrdConnection implements Closeable {
             nextSid = nextSid >= MAX_SID ? FIRST_SID : nextSid + 1;
             if (!streams.containsKey(id)) {
                 Stream stream = new Stream(id);
+                stream.opcode = request.opcode();
+                stream.startedNanos = System.nanoTime();
+                Activity activity = config.activity();
+                if (activity != null) {
+                    stream.future.whenComplete((response, cause) ->
+                            note(activity, stream, cause));
+                }
                 streams.put(id, stream);
                 return stream;
             }
         }
         throw new XrdConnectionException("all 65532 stream ids to " + url.host() + " are in use");
+    }
+
+    /** Tell the configured listener about one finished request, and never let
+     *  it break the connection that just used it. */
+    private void note(Activity activity, Stream stream, Throwable cause) {
+        try {
+            activity.request(url.serverKey(), stream.opcode, stream.bytes,
+                    java.time.Duration.ofNanos(System.nanoTime() - stream.startedNanos), cause);
+        } catch (RuntimeException e) {
+            Trace.warn(Trace.XROOTD, "%s: an activity listener threw %s",
+                    url.serverKey(), e);
+        }
     }
 
     // -----------------------------------------------------------------
@@ -694,6 +913,21 @@ public final class XrdConnection implements Closeable {
             while (!closed) {
                 ResponseHeader header =
                         ResponseHeader.decode(readFully(source, XrdConst.RESPONSE_HDRLEN));
+                Stream stream = streams.get(header.streamId());
+                // A bulk answer goes straight into the buffers the caller
+                // named, so long as nothing of it has been buffered already:
+                // one frame, no copy, no array of the size of the read.
+                BulkSink sink = header.status() == XrdConst.kXR_ok && stream != null
+                        && stream.sink != null && !stream.buffered() ? stream.sink : null;
+                if (sink != null) {
+                    lastActivity = System.nanoTime();
+                    Trace.dump(Trace.XROOTD, "%s: <- kXR_ok sid=%d, %d bytes into caller memory",
+                            url.serverKey(), header.streamId(), header.dataLength());
+                    sink.fill(source, header.dataLength());
+                    stream.bytes += header.dataLength();
+                    stream.future.complete(new ServerResponse(header.status(), EMPTY, null));
+                    continue;
+                }
                 dispatch(source, header, readFully(source, header.dataLength()));
             }
         } catch (IOException e) {
@@ -708,6 +942,12 @@ public final class XrdConnection implements Closeable {
             }
         } catch (XrdException e) {
             fail(e);
+        } catch (RuntimeException e) {
+            // A bug in a handler must not leave every request on this
+            // connection waiting for a reply that is never coming: the loop
+            // owns the socket, so it owns the failure too.
+            fail(new XrdProtocolException("handling a reply from " + url.host()
+                    + " failed: " + e, e));
         } finally {
             closeQuietly();
         }
@@ -715,6 +955,7 @@ public final class XrdConnection implements Closeable {
 
     private void dispatch(InputStream source, ResponseHeader header, byte[] body)
             throws IOException {
+        lastActivity = System.nanoTime();
         if (header.status() == XrdConst.kXR_attn) {
             attention(source, body);
             return;
@@ -730,7 +971,15 @@ public final class XrdConnection implements Closeable {
         switch (header.status()) {
             case XrdConst.kXR_ok, XrdConst.kXR_authmore -> {
                 stream.accumulate(body);
-                stream.future.complete(new ServerResponse(header.status(), stream.take(), null));
+                byte[] all = stream.take();
+                if (stream.sink != null) {
+                    // The reply arrived in pieces (kXR_oksofar first), so it
+                    // was all buffered; the sink still gets it, from memory.
+                    stream.sink.fill(new java.io.ByteArrayInputStream(all), all.length);
+                    stream.future.complete(new ServerResponse(header.status(), EMPTY, null));
+                } else {
+                    stream.future.complete(new ServerResponse(header.status(), all, null));
+                }
             }
             case XrdConst.kXR_oksofar -> stream.accumulate(body);
             case XrdConst.kXR_wait -> stream.future.complete(
@@ -764,6 +1013,21 @@ public final class XrdConnection implements Closeable {
     private void status(InputStream source, Stream stream, byte[] body) throws IOException {
         StatusInfo info = Responses.parseStatus(body);
         verifyStatusCrc(body, info);
+        if (stream.sink != null && !stream.buffered()) {
+            // The data of a kXR_status reply travels after the frame, so the
+            // sink can have it — which is what makes a page-verified read
+            // that never allocates possible.
+            Trace.dump(Trace.XROOTD, "%s: <- kXR_status sid=%d, %d bytes into caller memory",
+                    url.serverKey(), stream.id, info.dataLength());
+            stream.sink.fill(source, info.dataLength());
+            stream.bytes += info.dataLength();
+            stream.status = info;
+            if (info.isFinal()) {
+                stream.future.complete(
+                        new ServerResponse(XrdConst.kXR_status, EMPTY, stream.status));
+            }
+            return;
+        }
         byte[] data = readFully(source, info.dataLength());
         stream.accumulate(data);
         if (stream.status == null) {
@@ -957,6 +1221,14 @@ public final class XrdConnection implements Closeable {
         private final CompletableFuture<ServerResponse> future = new CompletableFuture<>();
         private final ByteArrayOutputStream buffer = new ByteArrayOutputStream();
         private StatusInfo status;
+        /** What was asked for, and since when: what an activity listener is
+         *  told about, and only ever written before the future completes. */
+        private int opcode;
+        private long startedNanos;
+        private long bytes;
+        /** Where this response's body goes, when it is going into memory the
+         *  caller already owns. Set before the request is transmitted. */
+        private BulkSink sink;
 
         Stream(int id) {
             this.id = id;
@@ -968,10 +1240,17 @@ public final class XrdConnection implements Closeable {
                         + MAX_ACCUMULATED + " bytes without ending");
             }
             buffer.writeBytes(data);
+            bytes += data.length;
         }
 
         byte[] take() {
             return buffer.toByteArray();
+        }
+
+        /** Whether anything has already been read from the wire for this
+         *  stream, which a sink cannot be handed a later frame past. */
+        boolean buffered() {
+            return buffer.size() > 0;
         }
     }
 

@@ -29,7 +29,10 @@ public final class XrdUrl {
 
         @Override
         public String toString() {
-            return host + ":" + port;
+            // An IPv6 literal wears brackets wherever it is written down, and
+            // a URL that left them off would be read back with the wrong port:
+            // the last colon would look like the one before it.
+            return (host.indexOf(':') >= 0 ? "[" + host + "]" : host) + ":" + port;
         }
     }
 

@@ -1,9 +1,13 @@
 package io.github.robc.jroot.client;
 
 import java.io.Closeable;
+import java.io.IOException;
+import java.io.InputStream;
+import java.nio.ByteBuffer;
 import java.time.Duration;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
@@ -17,6 +21,7 @@ import io.github.robc.jroot.XrdException;
 import io.github.robc.jroot.XrdProtocolException;
 import io.github.robc.jroot.XrdServerException;
 import io.github.robc.jroot.util.Trace;
+import io.github.robc.jroot.transfer.Checksum;
 import io.github.robc.jroot.wire.PagedIo;
 import io.github.robc.jroot.wire.Requests;
 import io.github.robc.jroot.wire.Responses;
@@ -52,6 +57,8 @@ public final class XrdFile implements Closeable {
     private static final int PG_RETRIES = 3;
 
     /** How long to leave a server that just dropped us before trying again. */
+    /** How long to leave a server that dropped the session, unless the
+     *  configuration says otherwise. */
     private static final Duration RETRY_PAUSE = Duration.ofSeconds(2);
 
     private final XrdClient client;
@@ -77,6 +84,7 @@ public final class XrdFile implements Closeable {
         this.options = options;
         this.mode = mode;
         this.session = new Session(connection, info.fhandle());
+        connection.fileOpened();
     }
 
     public XrdUrl url() {
@@ -250,6 +258,373 @@ public final class XrdFile implements Closeable {
             }).data()));
         }
         return out;
+    }
+
+    /**
+     * Read at {@code offset} into memory the caller already owns, taking at
+     * most {@link ByteBuffer#remaining()} bytes, and advance the buffer's
+     * position by what arrived — the contract a channel read has, so a loop
+     * that fills a block, a cache, or a page needs no array in between.
+     *
+     * <p>Short at end of file, like {@link #read}: the return value is what
+     * landed. A failure leaves the buffer's position alone; what reached it
+     * is undefined, and the exception is the answer.
+     *
+     * <p>A session lost under the read is rebuilt and the read repeated, as
+     * it is for every other call here — the bytes go to the same offsets
+     * either way, so repeating one is safe.
+     */
+    public int readInto(long offset, ByteBuffer destination) {
+        return readInto(offset, destination, null);
+    }
+
+    /**
+     * The same, feeding every byte that lands into {@code digest}.
+     *
+     * <p>This is how a cache verifies what it just filled without reading it
+     * again: the bytes are in the buffer either way, so the running sum costs
+     * one pass and nothing over the network — and it works on a server that
+     * will not compute a checksum of its own, which is most of them.
+     *
+     * <pre>{@code
+     * Checksum adler = Checksum.of("adler32");
+     * block.clear();
+     * file.readInto(offset, block, adler);
+     * String ofThisBlock = adler.value();
+     * }</pre>
+     *
+     * @param digest updated with the bytes this call placed, in the order
+     *               they were placed, or {@code null} for no digest
+     */
+    public int readInto(long offset, ByteBuffer destination, Checksum digest) {
+        check();
+        if (offset < 0) {
+            throw new IllegalArgumentException("cannot read at offset " + offset);
+        }
+        if (destination.isReadOnly()) {
+            throw new IllegalArgumentException("a read cannot be filled into a read-only buffer");
+        }
+        int total = 0;
+        while (destination.hasRemaining()) {
+            int want = Math.min(destination.remaining(), XrdConst.MAX_READ_LENGTH);
+            int base = destination.position();
+            long at = offset + total;
+            int[] placed = new int[1];
+            XrdConnection.BulkSink sink = (source, length) -> {
+                if (length > want) {
+                    throw new XrdProtocolException(url.host() + " answered a read of " + want
+                            + " bytes at " + at + " with " + length);
+                }
+                ByteBuffer target = destination.duplicate();
+                target.limit(base + length);
+                XrdConnection.BulkSink.fill(source, target, length);
+                placed[0] = length;
+            };
+            callInto(handle -> new Requests.Read(handle, at, want), sink);
+            destination.position(base + placed[0]);
+            foldInto(destination, base, placed[0], digest);
+            total += placed[0];
+            if (placed[0] < want) {
+                break;                          // the file ended inside this piece
+            }
+        }
+        return total;
+    }
+
+    /**
+     * The same as {@link #readInto}, with every 4 KiB page checked against the
+     * CRC32C the server sent for it before its bytes reach the buffer.
+     *
+     * <p>This is the read a cache wants: the verification costs a pass over
+     * data that is in cache anyway, and nothing is allocated for it. A page
+     * that fails its checksum throws and places nothing — the alternative is
+     * a block on disk that is quietly wrong.
+     */
+    public int pgReadInto(long offset, ByteBuffer destination) {
+        return pgReadInto(offset, destination, null);
+    }
+
+    /** {@link #pgReadInto(long, ByteBuffer)} feeding {@code digest} as well. */
+    public int pgReadInto(long offset, ByteBuffer destination, Checksum digest) {
+        check();
+        if (offset < 0) {
+            throw new IllegalArgumentException("cannot read at offset " + offset);
+        }
+        if (destination.isReadOnly()) {
+            throw new IllegalArgumentException("a read cannot be filled into a read-only buffer");
+        }
+        int total = 0;
+        while (destination.hasRemaining()) {
+            int want = Math.min(destination.remaining(), XrdConst.MAX_READ_LENGTH);
+            int base = destination.position();
+            long requestOffset = offset + total;
+            int[] placed = new int[1];
+            // Stateful across frames: a server may answer one request with
+            // several kXR_status frames, and the pages of each run on from
+            // where the last one stopped.
+            XrdConnection.BulkSink sink = (source, framed) -> {
+                int at = base + placed[0];
+                placed[0] += PagedIo.unpackInto(source, requestOffset + placed[0], framed,
+                        destination, at);
+            };
+            callInto(handle -> new Requests.PgRead(handle, requestOffset, want), sink);
+            destination.position(base + placed[0]);
+            foldInto(destination, base, placed[0], digest);
+            total += placed[0];
+            if (placed[0] < want) {
+                break;
+            }
+        }
+        return total;
+    }
+
+    /**
+     * A scattered read whose elements land in buffers the caller owns, one
+     * per range, in order. Nothing is allocated per element and nothing is
+     * copied twice: the reply's element headers are walked and each one's
+     * bytes go straight into its destination.
+     *
+     * <p>The reply must name the elements that were asked for. A server that
+     * answers with a different range is a protocol error rather than
+     * something to paper over — the alternative is bytes in the wrong place.
+     *
+     * @return the number of bytes placed, which is the sum of the element
+     *         lengths unless the file ended inside one
+     */
+    public int readVInto(List<long[]> ranges, List<ByteBuffer> destinations) {
+        check();
+        if (ranges.size() != destinations.size()) {
+            throw new IllegalArgumentException(ranges.size() + " ranges and "
+                    + destinations.size() + " destinations name different things");
+        }
+        if (ranges.isEmpty()) {
+            return 0;
+        }
+        int placed = 0;
+        for (int start = 0; start < ranges.size(); start += XrdConst.VEC_MAXSEGS) {
+            int end = Math.min(start + XrdConst.VEC_MAXSEGS, ranges.size());
+            List<long[]> batch = ranges.subList(start, end);
+            List<ByteBuffer> targets = destinations.subList(start, end);
+            for (ByteBuffer target : targets) {
+                if (target.isReadOnly()) {
+                    throw new IllegalArgumentException("a read cannot be filled into a read-only buffer");
+                }
+            }
+            int[] batchPlaced = new int[1];
+            int[] bases = new int[targets.size()];
+            int[] lengths = new int[targets.size()];
+            for (int i = 0; i < targets.size(); i++) {
+                bases[i] = targets.get(i).position();
+            }
+            XrdConnection.BulkSink sink = (source, size) ->
+                    batchPlaced[0] = scatter(source, size, batch, targets, bases, lengths);
+            // The segments are built from the handle the request is actually
+            // sent with: a session rebuilt under this read has a new one, and
+            // a readahead_list naming the old would be refused by the server.
+            callInto(handle -> new Requests.ReadV(segmentsOf(handle, batch)), sink);
+            for (int i = 0; i < targets.size(); i++) {
+                targets.get(i).position(bases[i] + lengths[i]);
+            }
+            placed += batchPlaced[0];
+        }
+        return placed;
+    }
+
+    /** The protocol's per-element form of a range list, for one handle. */
+    private static List<Requests.Segment> segmentsOf(byte[] fhandle, List<long[]> ranges) {
+        List<Requests.Segment> segments = new ArrayList<>(ranges.size());
+        for (long[] range : ranges) {
+            if (range[0] < 0 || range[1] < 0 || range[1] > Integer.MAX_VALUE) {
+                throw new IllegalArgumentException("range " + range[0] + "+" + range[1]
+                        + " is not something that can be read");
+            }
+            segments.add(new Requests.Segment(fhandle, range[0], (int) range[1]));
+        }
+        return segments;
+    }
+
+    /** What a best-effort vector read came to. */
+    public record VectorRead(int placed, List<Integer> failed) {
+
+        /** Whether every element was read. */
+        public boolean complete() {
+            return failed.isEmpty();
+        }
+
+        @Override
+        public String toString() {
+            return "VectorRead[" + placed + " bytes" + (failed.isEmpty() ? ""
+                    : ", failed elements " + failed) + "]";
+        }
+    }
+
+    /**
+     * {@link #readVInto} that will not lose a whole vector to one bad range.
+     *
+     * <p>A server answers a {@code kXR_readv} with one status for the whole
+     * request: an element past the end of the file, or one the storage cannot
+     * read, fails every element in it. A cache filling scattered blocks cannot
+     * afford that — it wants the blocks that are there and the index of the
+     * one that is not, so it can decide whether to refetch it elsewhere, skip
+     * it, or fail the client.
+     *
+     * <p>So a vector that fails is halved and retried, and halved again,
+     * until each element is either read or alone in a request that failed:
+     * one bad element among a thousand costs about ten requests rather than a
+     * thousand. A failure of the link rather than of the ranges is not
+     * bisected — it would fail identically — and is thrown as it was. What an
+     * element the server refused holds is undefined: it was never read, so
+     * nothing was placed in it, and the caller should treat those buffers as
+     * empty rather than as data.
+     */
+    public VectorRead readVIntoBestEffort(List<long[]> ranges, List<ByteBuffer> destinations) {
+        check();
+        if (ranges.size() != destinations.size()) {
+            throw new IllegalArgumentException(ranges.size() + " ranges and "
+                    + destinations.size() + " destinations name different things");
+        }
+        int[] placed = new int[1];
+        List<Integer> failed = new ArrayList<>();
+        for (int start = 0; start < ranges.size(); start += XrdConst.VEC_MAXSEGS) {
+            int end = Math.min(start + XrdConst.VEC_MAXSEGS, ranges.size());
+            isolate(ranges, destinations, start, end, placed, failed);
+        }
+        return new VectorRead(placed[0], List.copyOf(failed));
+    }
+
+    /**
+     * Read {@code ranges[from, to)} as one vector, or — when the server
+     * refuses the vector and the refusal is about the ranges — as two halves,
+     * down to the single element that is at fault.
+     */
+    private void isolate(List<long[]> ranges, List<ByteBuffer> destinations,
+            int from, int to, int[] placed, List<Integer> failed) {
+        try {
+            placed[0] += readVInto(ranges.subList(from, to), destinations.subList(from, to));
+            return;
+        } catch (XrdConnectionException e) {
+            throw e;                                // the link, not the ranges
+        } catch (XrdException e) {
+            if (to - from == 1) {
+                failed.add(from);
+                return;
+            }
+            int middle = from + (to - from) / 2;
+            isolate(ranges, destinations, from, middle, placed, failed);
+            isolate(ranges, destinations, middle, to, placed, failed);
+        }
+    }
+
+    /**
+     * {@link #read} without waiting for it here: the reply arrives as a
+     * future, completed on the connection's reader thread.
+     *
+     * <p>No session recovery: rebuilding one means opening the file again, and
+     * that is a decision a caller makes with its own deadline in hand (the
+     * blocking calls here make it for you). A failure surfaces as the
+     * {@link XrdException} it would have been, inside a
+     * {@link java.util.concurrent.CompletionException}.
+     */
+    public CompletableFuture<byte[]> readAsync(long offset, int length) {
+        check();
+        Session on = session;
+        return on.connection()
+                .submit(new Requests.Read(on.fhandle(), offset, length, 0))
+                .thenApply(ServerResponse::data);
+    }
+
+    /**
+     * {@link #readV} without waiting for it here, one request per batch of
+     * {@value io.github.robc.jroot.wire.XrdConst#VEC_MAXSEGS} segments, each
+     * batch sent when the one before it has answered.
+     */
+    public CompletableFuture<List<ReadVSegment>> readVAsync(List<long[]> ranges) {
+        check();
+        Session on = session;
+        CompletableFuture<List<ReadVSegment>> all =
+                CompletableFuture.completedFuture(new ArrayList<>());
+        for (int start = 0; start < ranges.size(); start += XrdConst.VEC_MAXSEGS) {
+            List<long[]> batch = ranges.subList(start,
+                    Math.min(start + XrdConst.VEC_MAXSEGS, ranges.size()));
+            List<Requests.Segment> segments = new ArrayList<>(batch.size());
+            for (long[] range : batch) {
+                segments.add(new Requests.Segment(on.fhandle(), range[0], (int) range[1]));
+            }
+            all = all.thenCompose(collected -> on.connection()
+                    .submit(new Requests.ReadV(segments))
+                    .thenApply(response -> {
+                        collected.addAll(Responses.parseReadV(response.data()));
+                        return collected;
+                    }));
+        }
+        return all;
+    }
+
+    /**
+     * One chunk of a long read at a time, into a buffer that is reused for the
+     * next one.
+     *
+     * <p>A proxy relaying an object, or a cache filling a storage engine that
+     * takes bytes as they come, has nowhere to put two gigabytes of array
+     * while it waits. This walks the range in pieces of {@code chunkSize},
+     * handing each to the caller before reading the next — so the memory is
+     * one chunk, whatever the file's size.
+     *
+     * <p>What the handler is given is a view of the same buffer every time,
+     * valid only for the length of the call: write it out, checksum it, or
+     * copy it, but do not keep it.
+     */
+    public interface ChunkHandler {
+
+        /** One piece of the read, at {@code offset} in the file. */
+        void chunk(long offset, ByteBuffer data);
+    }
+
+    /**
+     * {@link #forEachChunk(long, long, int, ChunkHandler)} at a megabyte a
+     * chunk, which is a round trip's worth on a wide-area link.
+     */
+    public long forEachChunk(long offset, long length, ChunkHandler handler) {
+        return forEachChunk(offset, length, 1 << 20, handler);
+    }
+
+    /**
+     * Read {@code length} bytes from {@code offset}, one chunk at a time.
+     *
+     * @param chunkSize how much to hold at once; capped at the size a server
+     *                  will answer in one request
+     * @return the bytes handed over, which is the range unless the file ended
+     *         inside it
+     */
+    public long forEachChunk(long offset, long length, int chunkSize, ChunkHandler handler) {
+        check();
+        if (offset < 0 || length < 0) {
+            throw new IllegalArgumentException("cannot read " + length + " bytes at " + offset);
+        }
+        if (chunkSize <= 0) {
+            throw new IllegalArgumentException("a chunk of " + chunkSize + " bytes reads nothing");
+        }
+        int size = Math.min(chunkSize, XrdConst.MAX_READ_LENGTH);
+        ByteBuffer buffer = ByteBuffer.allocate(size);
+        long done = 0;
+        while (done < length) {
+            int want = (int) Math.min(size, length - done);
+            buffer.clear();
+            buffer.limit(want);
+            int got = readInto(offset + done, buffer);
+            if (got <= 0) {
+                break;                          // the file ended
+            }
+            ByteBuffer view = buffer.duplicate();
+            view.position(0);
+            view.limit(got);
+            handler.chunk(offset + done, view.asReadOnlyBuffer());
+            done += got;
+            if (got < want) {
+                break;
+            }
+        }
+        return done;
     }
 
     /** Read with per-page CRC32C protection, verified before returning. */
@@ -503,12 +878,14 @@ public final class XrdFile implements Closeable {
         }
         closed = true;
         Session on = session;
+        on.connection().fileClosed();
         try {
             on.connection().request(new Requests.Close(on.fhandle()));
-        } catch (XrdConnectionException e) {
+        } catch (XrdException e) {
             // The handle went when the session did; there is nothing left to
             // give back, and a caller closing a file should not learn about
-            // the link that way.
+            // the link that way. Anything else — a server that answered the
+            // close with a refusal — is the same news from the other end.
             Trace.debug(Trace.XROOTD, "%s: closed with the session already gone (%s)",
                     path(), e.getMessage());
         }
@@ -561,6 +938,95 @@ public final class XrdFile implements Closeable {
      * <p>Threads that failed together recover once: the first through takes
      * the lock, and the others find the session already replaced and use it.
      */
+    /**
+     * Fill a {@code kXR_readv} reply's elements into the buffers the caller
+     * named, starting each at {@code bases[i]} so that repeating the request
+     * after a rebuilt session lands the same bytes in the same places.
+     *
+     * <p>The reply is a 16-byte header per element — fhandle, {@code rlen},
+     * {@code roffset} — with that element's bytes following it, which is what
+     * makes a sink possible at all: the layout says where the next bytes go
+     * before they arrive.
+     */
+    /**
+     * Feed the bytes now sitting in {@code buffer} at {@code from} into a
+     * running sum. A heap buffer is read through its own array; a direct one
+     * is walked in 64 KiB pieces, which is the only copy this costs.
+     */
+    private static void foldInto(ByteBuffer buffer, int from, int length, Checksum digest) {
+        if (digest == null || length <= 0) {
+            return;
+        }
+        if (buffer.hasArray()) {
+            digest.update(buffer.array(), buffer.arrayOffset() + from, length);
+            return;
+        }
+        ByteBuffer view = buffer.duplicate();
+        view.position(from);
+        view.limit(from + length);
+        byte[] scratch = new byte[Math.min(1 << 16, length)];
+        while (view.hasRemaining()) {
+            int n = Math.min(scratch.length, view.remaining());
+            view.get(scratch, 0, n);
+            digest.update(scratch, 0, n);
+        }
+    }
+
+    private static int scatter(InputStream source, int size, List<long[]> ranges,
+            List<ByteBuffer> targets, int[] bases, int[] lengths) throws IOException {
+        int consumed = 0;
+        int placed = 0;
+        for (int i = 0; i < ranges.size(); i++) {
+            byte[] header = XrdConnection.BulkSink.read(source, 16);
+            consumed += 16;
+            int rlen = ((header[4] & 0xFF) << 24) | ((header[5] & 0xFF) << 16)
+                    | ((header[6] & 0xFF) << 8) | (header[7] & 0xFF);
+            long roffset = 0;
+            for (int b = 8; b < 16; b++) {
+                roffset = (roffset << 8) | (header[b] & 0xFF);
+            }
+            long[] wanted = ranges.get(i);
+            if (roffset != wanted[0] || rlen != wanted[1]) {
+                throw new XrdProtocolException("a readv reply named " + rlen + " bytes at "
+                        + roffset + " where " + wanted[1] + " at " + wanted[0]
+                        + " was asked for");
+            }
+            ByteBuffer destination = targets.get(i);
+            if (bases[i] + rlen > destination.limit()) {
+                throw new XrdProtocolException("a readv reply of " + rlen
+                        + " bytes did not fit the " + (destination.limit() - bases[i])
+                        + " bytes left in the buffer waiting for it");
+            }
+            ByteBuffer target = destination.duplicate();
+            target.position(bases[i]);
+            target.limit(bases[i] + rlen);
+            XrdConnection.BulkSink.fill(source, target, rlen);
+            lengths[i] = rlen;
+            consumed += rlen;
+            placed += rlen;
+        }
+        if (consumed != size) {
+            throw new XrdProtocolException("a readv reply accounted for " + consumed
+                    + " of the " + size + " bytes the frame carried");
+        }
+        return placed;
+    }
+
+    /**
+     * One request built around this file's handle, its body going into
+     * {@code sink}, with the session rebuilt and the request repeated if the
+     * link is what failed.
+     */
+    private void callInto(Function<byte[], XrdRequest> build, XrdConnection.BulkSink sink) {
+        Session current = session;
+        try {
+            current.connection().requestInto(build.apply(current.fhandle()), sink);
+        } catch (XrdConnectionException e) {
+            Session rebuilt = recover(current, e);
+            rebuilt.connection().requestInto(build.apply(rebuilt.fhandle()), sink);
+        }
+    }
+
     private Session recover(Session stale, XrdConnectionException cause) {
         if (closed || client == null || client.config().recoveryWindow().isZero()) {
             throw cause;
@@ -579,6 +1045,7 @@ public final class XrdFile implements Closeable {
                     Session rebuilt = reopen();
                     Trace.info(Trace.CONNECTION, "%s: session rebuilt on %s",
                             path(), rebuilt.connection().url().serverKey());
+                    stale.connection().fileClosed();
                     session = rebuilt;
                     return rebuilt;
                 } catch (XrdServerException | XrdRedirectException e) {
@@ -587,7 +1054,8 @@ public final class XrdFile implements Closeable {
                 } catch (XrdException e) {
                     last = e;
                 }
-                if (System.nanoTime() + RETRY_PAUSE.toNanos() >= deadline) {
+                Duration pause = client.config().retryPause();
+                if (System.nanoTime() + pause.toNanos() >= deadline) {
                     throw new XrdConnectionException(path() + " could not be reopened within "
                             + window.toSeconds() + "s of losing its session: "
                             + last.getMessage(), last);
@@ -603,6 +1071,7 @@ public final class XrdFile implements Closeable {
         OpenInfo reopened = Responses.parseOpen(fresh.request(
                 new Requests.Open(url.pathWithCgi(), reopenOptions(), mode)).data(), url.path());
         fresh.ensureDataPaths();
+        fresh.fileOpened();
         return new Session(fresh, reopened.fhandle());
     }
 
@@ -623,9 +1092,9 @@ public final class XrdFile implements Closeable {
         return (options & writes) != 0;
     }
 
-    private static void pause() {
+    private void pause() {
         try {
-            Thread.sleep(RETRY_PAUSE.toMillis());
+            Thread.sleep(client.config().retryPause().toMillis());
         } catch (InterruptedException e) {
             Thread.currentThread().interrupt();
             throw new XrdConnectionException("interrupted while rebuilding a lost session", e);

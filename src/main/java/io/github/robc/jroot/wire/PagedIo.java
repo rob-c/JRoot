@@ -84,6 +84,80 @@ public final class PagedIo {
     }
 
     /**
+     * The same framing read off a socket straight into a buffer the caller
+     * owns: each page's CRC32C is checked before its bytes are written, so a
+     * page that fails never reaches the caller's memory.
+     *
+     * <p>{@code framedLength} is what the server said the pages come to,
+     * CRC32Cs included — {@code kXR_status} carries that number in its own
+     * header, which is what makes a sink possible: the reply says how many
+     * bytes follow before they arrive.
+     *
+     * @param destination where the page data goes, starting at {@code at}
+     * @return the bytes written, which is the data the pages carried
+     */
+    public static int unpackInto(java.io.InputStream source, long offset, int framedLength,
+            java.nio.ByteBuffer destination, int at) throws java.io.IOException {
+        if (framedLength <= 0) {
+            return 0;
+        }
+        byte[] scratch = new byte[XrdConst.kXR_pgPageSZ];
+        int remaining = framedLength;
+        int written = 0;
+        int page = 0;
+        int pageLen = XrdConst.kXR_pgPageSZ - (int) (offset % XrdConst.kXR_pgPageSZ);
+        while (remaining > 0) {
+            if (remaining < 4) {
+                throw new XrdProtocolException("a paged reply ended inside a page checksum");
+            }
+            long expected = readU32(source);
+            remaining -= 4;
+            int take = Math.min(pageLen, remaining);
+            if (take <= 0) {
+                throw new XrdProtocolException("a paged reply carried a checksum with no page");
+            }
+            readFully(source, scratch, take);
+            remaining -= take;
+            long actual = crc(scratch, 0, take);
+            if (actual != expected) {
+                throw new XrdProtocolException(String.format(
+                        "kXR_pgread page %d checksum mismatch at offset %d: computed %08x, server sent %08x",
+                        page, offset + written, actual, expected));
+            }
+            if (at + written + take > destination.limit()) {
+                throw new XrdProtocolException("a paged reply of " + framedLength
+                        + " bytes did not fit the buffer waiting for it");
+            }
+            java.nio.ByteBuffer view = destination.duplicate();
+            view.position(at + written);
+            view.put(scratch, 0, take);
+            written += take;
+            pageLen = XrdConst.kXR_pgPageSZ;
+            page++;
+        }
+        return written;
+    }
+
+    private static long readU32(java.io.InputStream source) throws java.io.IOException {
+        byte[] four = new byte[4];
+        readFully(source, four, 4);
+        return ((four[0] & 0xFFL) << 24) | ((four[1] & 0xFFL) << 16)
+                | ((four[2] & 0xFFL) << 8) | (four[3] & 0xFFL);
+    }
+
+    private static void readFully(java.io.InputStream source, byte[] into, int length)
+            throws java.io.IOException {
+        int read = 0;
+        while (read < length) {
+            int n = source.read(into, read, length - read);
+            if (n < 0) {
+                throw new java.io.EOFException("the server closed the connection");
+            }
+            read += n;
+        }
+    }
+
+    /**
      * Strip and verify the page framing of a {@code kXR_pgread} reply for a
      * read that started at {@code offset}. A checksum mismatch throws: the
      * protocol's retry machinery (pgread with page correction) is not worth

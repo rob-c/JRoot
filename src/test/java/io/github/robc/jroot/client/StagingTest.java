@@ -109,4 +109,72 @@ class StagingTest {
             assertEquals(XrdConst.kXR_cancel, cancel.params()[0] & 0xFF);
         }
     }
+
+    /** A query answer for one file in the given state. */
+    private static MockXrootd.Reply prepState(String path, boolean online, boolean requested) {
+        return MockXrootd.Reply.ok("{\"request_id\":\"7f3a\",\"responses\":[{\"path\":\"" + path
+                + "\",\"path_exists\":1,\"on_tape\":1,\"online\":" + (online ? 1 : 0)
+                + ",\"requested\":" + (requested ? 1 : 0) + ",\"has_reqid\":1,"
+                + "\"req_time\":\"1700000000\",\"error_text\":\"\","
+                + "\"state\":\"" + (online ? "online" : "staging") + "\"}]}");
+    }
+
+    @Test
+    void stagesAnOfflineFileAndWaitsForIt() throws IOException {
+        try (MockXrootd server = new MockXrootd()) {
+            server.on(XrdConst.kXR_stat, MockXrootd.answering(request ->
+                            MockXrootd.Reply.ok(MockXrootd.statLine("id", 4096,
+                                    XrdConst.kXR_offline, 7))))
+                    .on(XrdConst.kXR_prepare, MockXrootd.answering(request ->
+                            MockXrootd.Reply.ok("7f3a")))
+                    .on(XrdConst.kXR_query, MockXrootd.answering(request ->
+                            prepState("/store/one", true, true)));
+            try (io.github.robc.jroot.JRoot jroot = io.github.robc.jroot.JRoot.open(config())) {
+                String url = server.url("/store/one");
+                io.github.robc.jroot.JRoot.Online online = jroot.ensureOnline(List.of(url),
+                        java.time.Duration.ofSeconds(5), java.time.Duration.ofMillis(20));
+                assertTrue(online.complete(), "staged and then reported online");
+                assertEquals(List.of(url), online.online());
+                assertTrue(online.waiting().isEmpty());
+            }
+            assertTrue(server.opcodes().contains(XrdConst.kXR_prepare),
+                    "an offline file has to be asked for");
+        }
+    }
+
+    @Test
+    void doesNotStageAFileThatIsAlreadyOnline() throws IOException {
+        try (MockXrootd server = new MockXrootd()) {
+            server.on(XrdConst.kXR_stat, MockXrootd.answering(request ->
+                    MockXrootd.Reply.ok(MockXrootd.statLine("id", 4096, 0, 7))));
+            try (io.github.robc.jroot.JRoot jroot = io.github.robc.jroot.JRoot.open(config())) {
+                io.github.robc.jroot.JRoot.Online online = jroot.ensureOnline(
+                        List.of(server.url("/store/one")));
+                assertTrue(online.complete());
+            }
+            assertFalse(server.opcodes().contains(XrdConst.kXR_prepare),
+                    "nothing was offline, so nothing was asked for");
+        }
+    }
+
+    @Test
+    void givesUpWhenTheSiteNeverSaysItIsOnline() throws IOException {
+        try (MockXrootd server = new MockXrootd()) {
+            server.on(XrdConst.kXR_stat, MockXrootd.answering(request ->
+                            MockXrootd.Reply.ok(MockXrootd.statLine("id", 4096,
+                                    XrdConst.kXR_offline, 7))))
+                    .on(XrdConst.kXR_prepare, MockXrootd.answering(request ->
+                            MockXrootd.Reply.ok("7f3a")))
+                    .on(XrdConst.kXR_query, MockXrootd.answering(request ->
+                            prepState("/store/one", false, true)));
+            try (io.github.robc.jroot.JRoot jroot = io.github.robc.jroot.JRoot.open(config())) {
+                String url = server.url("/store/one");
+                io.github.robc.jroot.JRoot.Online online = jroot.ensureOnline(List.of(url),
+                        java.time.Duration.ofMillis(300), java.time.Duration.ofMillis(50));
+                assertFalse(online.complete(), "the deadline is the caller's to set and reach");
+                assertEquals(List.of(url), online.waiting());
+                assertTrue(online.online().isEmpty());
+            }
+        }
+    }
 }

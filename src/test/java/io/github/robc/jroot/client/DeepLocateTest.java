@@ -97,4 +97,42 @@ class DeepLocateTest {
             }
         }
     }
+
+    @Test
+    void aFacadeSaysWhereAFileCanBeReadFrom(@org.junit.jupiter.api.io.TempDir java.nio.file.Path dir)
+            throws IOException {
+        try (MockXrootd site = new MockXrootd()) {
+            site.on(XrdConst.kXR_locate, MockXrootd.answering(request ->
+                    MockXrootd.Reply.ok("Sr" + address(site))));
+            try (io.github.robc.jroot.JRoot jroot = io.github.robc.jroot.JRoot.open(config())) {
+                String url = site.url("/store/f.root");
+                assertEquals(List.of(XrdUrl.parse(url).at(address(site)).toString()),
+                        jroot.replicasOf(url),
+                        "a replica list is what a cache keys its block fetches by");
+            }
+        }
+    }
+
+    @Test
+    void aMetalinkBecomesAReplicaList(@org.junit.jupiter.api.io.TempDir java.nio.file.Path dir)
+            throws IOException {
+        String metalink = """
+                <?xml version="1.0" encoding="utf-8"?>
+                <metalink xmlns="urn:ietf:params:xml:ns:metalink">
+                  <file name="/store/data/file.root">
+                    <size>1024</size>
+                    <url priority="1">root://one.example.org//store/data/file.root</url>
+                    <url priority="2">root://two.example.org//store/data/file.root</url>
+                  </file>
+                </metalink>
+                """;
+        java.nio.file.Path file = dir.resolve("file.root.meta4");
+        java.nio.file.Files.writeString(file, metalink);
+        try (io.github.robc.jroot.JRoot jroot = io.github.robc.jroot.JRoot.open(config())) {
+            assertEquals(List.of("root://one.example.org//store/data/file.root",
+                            "root://two.example.org//store/data/file.root"),
+                    jroot.replicasOf(file.toString()),
+                    "a publisher's list, in the order the publisher ranked it");
+        }
+    }
 }

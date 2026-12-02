@@ -101,6 +101,214 @@ XRootD request carries its own offset, so repeating one writes the same bytes
 to the same place — which is what makes this safe here and not in a protocol
 with a cursor.
 
+## Using it from a service
+
+A command opens a file, reads it, and exits: the connection it made is not
+worth keeping and the array it read into is about to be freed. A cache, a
+proxy or a transfer daemon is the other shape of client. It already owns the
+memory it wants the bytes in, it holds hundreds of files open against the same
+twenty servers, it would rather not be told to wait, and it runs for weeks.
+Those four things have ways in of their own.
+
+**A pool, rather than a connection.** One connection per server is a command's
+idea of enough. A service says how many it wants, how much work one connection
+may carry before another opens, and how long an idle socket is kept — because
+the difference between a pool and a leak is that third number.
+
+```java
+Config config = Config.defaults()
+        .withMaxConnectionsPerServer(4)              // sockets one server may have
+        .withStreamsPerConnection(64)                // in flight before another opens
+        .withIdleTimeout(Duration.ofMinutes(5))      // nothing idle is kept past this
+        .withRetryPause(Duration.ofMillis(250));     // a dropped session waits this long
+```
+
+A connection is chosen when a file is opened, and what counts is the load on
+each socket — requests in flight *and* the handles that live on it, because a
+handle belongs to the connection that granted it and outlasts any request. So
+a service that holds a thousand files open spreads them over the connections
+it allowed itself instead of stacking them on the first. `connectionCount()` is
+the number for a metrics endpoint; `connections()` is the detail behind it —
+which server, how much in flight, how many handles, how long idle.
+
+**Reading into memory you already have.** `read` allocates an array and hands
+it over; a cache filling a block, or a proxy relaying a range, has the memory
+already. `readInto` takes that buffer and advances its position the way a
+channel read does, and `readVInto` scatters a vector read's elements into one
+buffer each — the reply's 16-byte element headers are walked and the bytes go
+straight where they belong, with no array in the middle.
+
+```java
+ByteBuffer block = ByteBuffer.allocate(1 << 20);
+int got = file.readInto(offset, block);                 // short at end of file
+
+file.readVInto(List.of(new long[] {0, 65536},           // ranges
+                       new long[] {1 << 20, 65536}),
+               List.of(first, second));                 // one buffer each
+```
+
+Fill a block and sum it in the same pass, which is how a cache checks what it
+just stored without reading it twice:
+
+```java
+Checksum adler = Checksum.of("adler32");
+block.clear();
+file.readInto(offset, block, adler);
+String ofThisBlock = adler.value();                     // and Checksum.same(…, …)
+```
+
+A range too big to hold whole — a proxy relaying an object, a cache feeding a
+storage engine that takes what it is given — is walked instead:
+
+```java
+long read = file.forEachChunk(offset, length, 1 << 20, (at, data) -> {
+    channel.write(data);                                // a view, reused per chunk
+});
+```
+
+A reply that names a range other than the one asked for is refused rather than
+placed: bytes in the wrong block is the one outcome a cache cannot have.
+
+A vector read that the server refuses fails every element in it — one range
+past the end of the file, one block the storage cannot read, and the cache
+loses the other nine hundred. `readVIntoBestEffort` halves a refused vector and
+retries, down to the element at fault, so one bad range costs about ten
+requests instead of a thousand and the rest of the blocks still arrive:
+
+```java
+XrdFile.VectorRead read = file.readVIntoBestEffort(ranges, blocks);
+if (!read.complete()) {
+    // read.failed() is the index of each range the server would not deliver,
+    // and read.placed() is what did arrive.
+}
+```
+
+`readInto` fills what you asked for: a buffer larger than one request is walked
+in pieces of the server's own limit, and the call is short only at end of file.
+`pgReadInto` is the same read with every 4 KiB page checked against the CRC32C
+the server sent for it before its bytes reach the buffer — the verification
+costs a pass over data a cache is going to keep anyway, and nothing is allocated
+for it. A page that fails throws and places nothing.
+
+```java
+int verified = file.pgReadInto(offset, block);          // page by page, no array
+byte[] framed = PagedIo.packPages(offset, block);      // and the other direction,
+                                                      // to answer a kXR_pgread
+```
+
+**Answers as futures.** `readAsync` and `readVAsync` return the same reply
+without blocking the caller, and `XrdConnection.submit` is the same thing one
+level down, for a caller that wants to put its own request on the wire:
+
+```java
+CompletableFuture<byte[]> header = file.readAsync(0, 512);
+CompletableFuture<List<ReadVSegment>> baskets = file.readVAsync(ranges);
+```
+
+These do not rebuild a session that breaks, deliberately: reopening a file is a
+decision with a deadline attached, and the blocking calls make it for you.
+Nothing in the future API needs a platform thread either, so a service is free
+to drive it from `jroot.async(Executors.newVirtualThreadPerTaskExecutor())`
+rather than the eight threads `async()` gives a command.
+
+**A file that lives in several places.** A handle belongs to one server, so a
+replica list is not something `XrdFile` can hold. `ReplicaFile` is:
+
+```java
+try (ReplicaFile file = client.openReplicas(urls)) {     // a list you already have
+    file.readVInto(ranges, blocks);
+}
+try (ReplicaFile file = client.openReplicated(url)) {    // or ask the managers
+    file.readInto(offset, block);
+}
+```
+
+Reads carry their own offsets and change nothing, so a request that failed on
+one replica means the same thing on the next one, which is the whole licence
+for retrying it. A server that will not answer is dropped for the life of the
+handle, and so is one that could not produce the bytes — busy, unwell, or
+holding a block whose checksum is wrong
+(`XrdServerException.isTransient()`). A refusal about the file or the request —
+not found, not authorised, a range that makes no sense — is not retried
+anywhere else, because the next server holds the same file under the same
+rules. The handle answers `stat`, `checksum`, `pgRead` and the two async reads
+on the replica that is serving, so nothing needs the `XrdFile` underneath. `openReplicated` asks the redirectors with `deepLocate`
+and keeps the URL itself as the last resort, since a data server that is
+unreachable from here says nothing about the manager that named it.
+
+A handle measures what each replica takes to answer — `latencies()`, a
+per-replica running average — and re-opens on the one that has been fastest,
+putting an untried replica before one measured slow. That is the number to
+report when a site asks why the cache is reading from where it is reading
+from.
+
+`JRoot.replicasOf(url)` is where that list comes from without a handle: the
+data servers a federation's managers name, followed down to the leaves, or —
+for a `.meta4` URL — the publisher's own list, in the order the publisher
+ranked it.
+
+```java
+List<String> places = jroot.replicasOf(url);
+try (ReplicaFile file = jroot.xrootd().openReplicas(places)) {
+    file.pgReadInto(offset, block);
+}
+```
+
+**Files that may be on tape.** A cache in front of tape has one question it
+cannot answer for itself: the read it is about to serve will otherwise sit on a
+recall nobody asked for. `ensureOnline` asks a site to bring files online and
+waits until it says they are, or until the caller's deadline passes.
+
+```java
+JRoot.Online online = jroot.ensureOnline(urls, Duration.ofMinutes(5));
+if (!online.complete()) {
+    // online.waiting() is what the site would not deliver in time,
+    // online.last() is what it said about each of them.
+}
+```
+
+**Before the first client.** A service is asked whether it is ready, and it
+would rather not answer by making a user wait for a GSI exchange. `ready(urls)`
+asks every place named whether it answered, and how long it took; a `.root://`
+sweep leaves its sessions up, so the first real request pays for nothing.
+`warmUp(urls)` does the same on its own, and `connections()` is the pool from
+the outside — which server, how much in flight, how long idle — which is what
+an operator asks for when they find forty open sockets.
+
+```java
+for (JRoot.Readiness place : jroot.ready(origins, Duration.ofSeconds(5))) {
+    report.gauge(place.url(), place.ready() ? 1 : 0, place.took());
+}
+jroot.xrootd().warmUp(origins);
+List<XrdClient.ConnectionInfo> held = jroot.xrootd().connections();
+```
+
+**Counting what you caused.** `Config.withActivity` is told about every request
+as it finishes — server, opcode, bytes, how long the far end took, and the
+exception when there was one. It is called on the thread that completed the
+request, so it must be cheap: it is the accounting that ends up in a metrics
+endpoint or a UDP record, not a log line.
+
+```java
+Config config = Config.defaults().withActivity((server, opcode, bytes, elapsed, failure) -> {
+    requests.labels(server, XrdConst.requestName(opcode)).observe(elapsed);
+    if (failure != null) errors.increment();
+});
+```
+
+**Saying which server you meant.** The GSI exchange proves the server holds a
+valid certificate; it does not say the certificate is for the host you dialled.
+`withExpectedServerNames` is the check, with the wildcard rule TLS uses:
+
+```java
+Config.defaults().withExpectedServerNames(List.of("eos-door.cern.ch",
+                                                "eos-door.grid.cern.ch"));
+```
+
+Empty is the historical behaviour — no name check — and is only right for a
+lab. A site whose door is an alias over several servers lists every name the
+alias resolves to.
+
 Configuration is immutable, with a `with…` for each field and a builder for
 when several change together:
 

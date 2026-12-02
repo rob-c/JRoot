@@ -139,6 +139,7 @@ final class MockXrootd implements AutoCloseable {
     private final List<Socket> clients = new CopyOnWriteArrayList<>();
     private final Map<Integer, DataPath> paths = new ConcurrentHashMap<>();
     private final AtomicInteger nextPathId = new AtomicInteger(1);
+    private final AtomicInteger accepted = new AtomicInteger();
     private volatile int protocolFlags;
     private volatile String securityOffer = "";
     private volatile boolean running = true;
@@ -152,6 +153,13 @@ final class MockXrootd implements AutoCloseable {
 
     int port() {
         return listener.getLocalPort();
+    }
+
+    /** How many sessions this server has accepted since it started, which is
+     *  how a test sees whether a client pooled its connections or made one
+     *  per request. */
+    int accepted() {
+        return accepted.get();
     }
 
     String url(String path) {
@@ -188,6 +196,7 @@ final class MockXrootd implements AutoCloseable {
         while (running) {
             try {
                 Socket socket = listener.accept();
+                accepted.incrementAndGet();
                 clients.add(socket);
                 Thread worker = new Thread(() -> serve(socket), "mock-xrootd-session");
                 worker.setDaemon(true);

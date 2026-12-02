@@ -249,4 +249,28 @@ class GsiDelegationTest {
         server.agree(credential.step(server.certChallenge(serverChain())));
         assertArrayEquals(server.sessionKey, credential.sessionKey());
     }
+
+    @Test
+    void acceptsAServerThatProvesTheNameItWasAskedFor(@TempDir Path directory) throws Exception {
+        // The certificate serverChain() mints is for host/data.example.org.
+        GsiCredential credential = new GsiCredential(proxy(), "ssl", "", store(directory, ca), false,
+                List.of("host/data.example.org"));
+        Server server = new Server();
+        credential.initial();
+        server.agree(credential.step(server.certChallenge(serverChain())));
+        assertNotNull(credential.sessionKey());
+    }
+
+    @Test
+    void refusesAServerThatProvesANameNobodyAskedFor(@TempDir Path directory) throws Exception {
+        // A valid certificate for another host is still a valid certificate:
+        // the chain check passes, and the name check is what stops the session.
+        GsiCredential credential = new GsiCredential(proxy(), "ssl", "", store(directory, ca), false,
+                List.of("eos.example.org"));
+        Server server = new Server();
+        credential.initial();
+        XrdAuthException e = assertThrows(XrdAuthException.class,
+                () -> credential.step(server.certChallenge(serverChain())));
+        assertTrue(e.getMessage().contains("none of"), e.getMessage());
+    }
 }

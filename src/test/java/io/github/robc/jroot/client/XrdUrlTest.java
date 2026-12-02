@@ -139,4 +139,19 @@ class XrdUrlTest {
         assertEquals("data.example", url.at("data.example").host());
         assertEquals(XrdConst.DEFAULT_PORT, url.at("data.example:not-a-port").port());
     }
+
+    @Test
+    void writesAnIpv6LiteralBackWithItsBrackets() {
+        // A locate answer is "host:port" with brackets, and a URL that dropped
+        // them would be read back with the last colon as the port separator.
+        XrdUrl url = XrdUrl.parse("root://[2001:db8::1]:1094//store/f");
+        assertEquals("2001:db8::1", url.host());
+        assertEquals("root://[2001:db8::1]:1094", url.serverKey());
+        assertEquals("root://[2001:db8::1]:1094//store/f", url.toString());
+
+        XrdUrl again = XrdUrl.parse(url.toString());
+        assertEquals("2001:db8::1", again.host(), "the brackets have to survive the round trip");
+        assertEquals(1094, again.port());
+        assertEquals("/store/f", again.path());
+    }
 }

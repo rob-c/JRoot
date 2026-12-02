@@ -6,6 +6,7 @@ import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.security.SecureRandom;
+import java.security.cert.X509Certificate;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Optional;
@@ -73,6 +74,7 @@ public final class GsiCredential implements Credential {
     private final String issuerHash;
     private final CaStore caStore;
     private final boolean delegate;
+    private final List<String> expectedServerNames;
     private final SecureRandom random = new SecureRandom();
     private byte[] rtag = new byte[0];
     private byte[] sessionKey;
@@ -81,7 +83,6 @@ public final class GsiCredential implements Credential {
     public GsiCredential(X509Proxy proxy, String cryptoModule, String issuerHash) {
         this(proxy, cryptoModule, issuerHash, null, false);
     }
-
     /**
      * @param caStore where the server's chain must anchor, or {@code null} to
      *                take it on trust — which is what {@code verifyPeer(false)}
@@ -90,11 +91,25 @@ public final class GsiCredential implements Credential {
      */
     public GsiCredential(X509Proxy proxy, String cryptoModule, String issuerHash,
                          CaStore caStore, boolean delegate) {
+        this(proxy, cryptoModule, issuerHash, caStore, delegate, List.of());
+    }
+
+    /**
+     * @param expectedServerNames names the server certificate must carry, any
+     *                            one of which is enough; empty asks for no
+     *                            name check, which the exchange's own rules do
+     *                            not otherwise provide
+     */
+    public GsiCredential(X509Proxy proxy, String cryptoModule, String issuerHash,
+                         CaStore caStore, boolean delegate,
+                         List<String> expectedServerNames) {
         this.proxy = proxy;
         this.cryptoModule = cryptoModule == null || cryptoModule.isBlank() ? "ssl" : cryptoModule;
         this.issuerHash = issuerHash == null ? "" : issuerHash;
         this.caStore = caStore;
         this.delegate = delegate;
+        this.expectedServerNames = expectedServerNames == null
+                ? List.of() : List.copyOf(expectedServerNames);
     }
 
     /** Build a GSI credential from the proxy the environment points at, or
@@ -118,7 +133,7 @@ public final class GsiCredential implements Credential {
         return Optional.of(new GsiCredential(proxy,
                 options.getOrDefault("c", "ssl"), options.getOrDefault("ca", ""),
                 config.verifyPeer() ? CaStore.discover(config.caPath()) : null,
-                config.delegateProxy()));
+                config.delegateProxy(), config.expectedServerNames()));
     }
 
     public X509Proxy proxy() {
@@ -222,16 +237,34 @@ public final class GsiCredential implements Credential {
      * client's random tag: the padding XrdSecgsi uses there is not pinned
      * down by anything this implementation could be written against, and a
      * check that might pass wrongly is worse than none.
+     *
+     * <p>The name is a separate question from the chain, and answered here
+     * because here is where the certificate is: a valid certificate for some
+     * other host is still a valid certificate. When
+     * {@link Config#expectedServerNames()} is empty nothing is compared, which
+     * is the exchange's historical behaviour; when it is not, a server that
+     * proves a name nobody asked for is refused.
      */
     private void verifyPeerChain(GsiMessage.Decoded message) {
-        if (caStore == null) {
-            return;
-        }
         byte[] pem = message.find(GsiMessage.BUCKET_X509);
-        if (pem == null || pem.length == 0) {
-            return;
+        List<X509Certificate> chain = pem == null || pem.length == 0
+                ? List.of() : X509Proxy.parseChain(pem);
+        if (chain.isEmpty()) {
+            if (expectedServerNames.isEmpty()) {
+                return;
+            }
+            throw new XrdAuthException("the server sent no certificate, so it cannot be shown to be "
+                    + expectedServerNames);
         }
-        caStore.verify(X509Proxy.parseChain(pem), "the server");
+        if (caStore != null) {
+            caStore.verify(chain, "the server");
+        }
+        if (!expectedServerNames.isEmpty()
+                && !io.github.robc.jroot.util.ServerNames.matches(chain.get(0), expectedServerNames)) {
+            throw new XrdAuthException("the server proved it holds "
+                    + chain.get(0).getSubjectX500Principal().getName()
+                    + ", which is none of " + expectedServerNames);
+        }
     }
 
     /**

@@ -305,6 +305,13 @@ public final class XrdConst {
     // kXR_oksofar cannot grow the client's heap without limit. ----
     public static final int MAX_RESPONSE_BODY = 64 * 1024 * 1024;
     public static final int VEC_MAXSEGS = 1024;
+    /**
+     * The most a single {@code kXR_read} or {@code kXR_pgread} should ask for.
+     * A server answers a longer one from its own {@code readv_ior_max} ceiling
+     * downwards, or refuses it outright, so a caller with a bigger buffer
+     * walks it in pieces of this size rather than hoping.
+     */
+    public static final int MAX_READ_LENGTH = 2_097_136;
     public static final int DEFAULT_PORT = 1094;
 
     private static final Map<Integer, String> REQUEST_NAMES = Map.ofEntries(

@@ -179,6 +179,25 @@ class TransferTest {
                 "the size was reported inconsistently: " + totals);
     }
 
+    @Test
+    void reportsProgressThatNeverGoesBackwards() {
+        // Chunks finish in whatever order the workers get them, so the numbers
+        // reaching the callback are not in order. A bar that jumps back is
+        // worse than one that updates less often.
+        List<Long> seen = java.util.Collections.synchronizedList(new ArrayList<>());
+        transfer.run(Transfer.Plan.of(file.toString(), dir.resolve("ordered.root").toString())
+                .withChunkSize(4096)
+                .withParallel(8)
+                .withProgress((done, total) -> seen.add(done)));
+
+        long previous = -1;
+        for (long done : seen) {
+            assertTrue(done > previous, "progress went backwards: " + seen);
+            previous = done;
+        }
+        assertEquals(content.length, previous, "the last word is the size");
+    }
+
     // -----------------------------------------------------------------
     // Checking it arrived
     // -----------------------------------------------------------------

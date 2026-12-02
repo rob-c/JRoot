@@ -220,12 +220,13 @@ public final class Transfer {
             throw new XrdException("a copy needs a source");
         }
         long started = System.nanoTime();
+        Reporter reporter = new Reporter(resolved.progress());
         Trace.info(Trace.COPY, "copying %s to %s, %d way%s", resolved.sources(),
                 resolved.target(), resolved.parallel(), resolved.parallel() == 1 ? "" : "s");
         try {
             long bytes = JRoot.transportOf(resolved.target()) == JRoot.Transport.HTTP
-                    ? throughATemporaryFile(resolved)
-                    : pull(resolved, resolved.target());
+                    ? throughATemporaryFile(resolved, reporter)
+                    : pull(resolved, resolved.target(), reporter);
             Duration elapsed = Duration.ofNanos(System.nanoTime() - started);
             Result result = verify(resolved, bytes, elapsed);
             Trace.info(Trace.COPY, "copied %s", result);
@@ -251,11 +252,11 @@ public final class Transfer {
      * so there is no offset to pull chunks into. The parallel read still
      * pays off — it just lands on local disk first, and the upload follows.
      */
-    private long throughATemporaryFile(Plan plan) {
+    private long throughATemporaryFile(Plan plan, Reporter reporter) {
         Path staged = null;
         try {
             staged = Files.createTempFile("jroot-", ".part");
-            long bytes = pull(plan, staged.toUri().toString());
+            long bytes = pull(plan, staged.toUri().toString(), reporter);
             jroot.webdav().write(plan.target(), staged);
             return bytes;
         } catch (IOException e) {
@@ -276,14 +277,14 @@ public final class Transfer {
      * The transfer proper: every chunk of the file, drawn from whichever
      * replica is free and working, written where it belongs.
      */
-    private long pull(Plan plan, String target) {
+    private long pull(Plan plan, String target, Reporter reporter) {
         Replicas replicas = new Replicas(jroot, plan.sources(), plan.parallel());
         try {
             long size = replicas.size();
             if (size < 0) {
                 // No replica would say how big it is, so there is nothing to
                 // divide between them: read it through, one chunk after the next.
-                return single(plan, replicas, target);
+                return single(plan, replicas, target, reporter);
             }
             int chunkSize = Math.max(plan.chunkSize(), 1);
             ConcurrentLinkedQueue<Long> queue = new ConcurrentLinkedQueue<>();
@@ -305,7 +306,7 @@ public final class Transfer {
                                 int want = (int) Math.min(chunkSize, size - at);
                                 byte[] chunk = replicas.read(at, want, plan.retries());
                                 sink.write(at, chunk);
-                                report(plan, done.addAndGet(chunk.length), size);
+                                reporter.report(done.addAndGet(chunk.length), size);
                             }
                             return null;
                         }));
@@ -324,7 +325,7 @@ public final class Transfer {
     }
 
     /** A source of unknown length: read until it stops giving bytes. */
-    private long single(Plan plan, Replicas replicas, String target) {
+    private long single(Plan plan, Replicas replicas, String target, Reporter reporter) {
         long at = 0;
         try (Sink sink = jroot.sink(target)) {
             while (true) {
@@ -334,7 +335,7 @@ public final class Transfer {
                 }
                 sink.write(at, chunk);
                 at += chunk.length;
-                report(plan, at, -1);
+                reporter.report(at, -1);
             }
         }
         return at;
@@ -733,12 +734,31 @@ public final class Transfer {
         }
     }
 
-    private void report(Plan plan, long done, long total) {
-        Progress progress = plan.progress();
-        if (progress == null) {
-            return;
+    /**
+     * A plan's progress, kept strictly increasing.
+     *
+     * <p>Chunks finish in whatever order the workers get them, so the counter
+     * a worker reports is not in the order the callbacks arrive: serialising
+     * them is not enough, because the thread that reached the highest number
+     * can be the one that arrives at the lock last. A bar that jumps back is
+     * worse than one that updates less often, so a value that is not past the
+     * last one is dropped, and the last word on a finished transfer is its
+     * size.
+     */
+    private static final class Reporter {
+
+        private final Progress progress;
+        private long highWater = -1;
+
+        Reporter(Progress progress) {
+            this.progress = progress;
         }
-        synchronized (progress) {
+
+        synchronized void report(long done, long total) {
+            if (progress == null || done <= highWater) {
+                return;
+            }
+            highWater = done;
             progress.advanced(done, total);
         }
     }

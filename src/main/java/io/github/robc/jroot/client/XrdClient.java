@@ -1,6 +1,7 @@
 package io.github.robc.jroot.client;
 
 import java.io.Closeable;
+import java.io.IOException;
 import java.nio.charset.StandardCharsets;
 import java.security.SecureRandom;
 import java.time.Duration;
@@ -9,10 +10,8 @@ import java.util.ArrayList;
 import java.util.Deque;
 import java.util.LinkedHashSet;
 import java.util.List;
-import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
-import java.util.concurrent.ConcurrentHashMap;
 
 import io.github.robc.jroot.Config;
 import io.github.robc.jroot.XrdException;
@@ -54,7 +53,7 @@ public final class XrdClient implements Closeable {
     private static final Duration TPC_TIMEOUT = Duration.ofHours(1);
 
     private final Config config;
-    private final Map<String, XrdConnection> connections = new ConcurrentHashMap<>();
+    private final ConnectionPool pool;
 
     public XrdClient() {
         this(Config.defaults());
@@ -62,10 +61,86 @@ public final class XrdClient implements Closeable {
 
     public XrdClient(Config config) {
         this.config = config;
+        this.pool = new ConnectionPool(config);
     }
 
     public Config config() {
         return config;
+    }
+
+    /**
+     * How many connections this client is holding right now — the number a
+     * service reports, and the one that tells it whether an idle timeout is
+     * doing its job.
+     */
+    public int connectionCount() {
+        return pool.size();
+    }
+
+    /**
+     * One connection, as a service would report it: the server, what is
+     * outstanding on it, how many handles live on it, and how long it has
+     * been quiet.
+     */
+    public record ConnectionInfo(String serverKey, int inFlight, int openFiles, long idleMillis) {
+
+        @Override
+        public String toString() {
+            return serverKey + " (" + inFlight + " in flight, " + openFiles + " open, idle "
+                    + idleMillis + " ms)";
+        }
+    }
+
+    /**
+     * What the pool is holding, one entry per connection: which servers are
+     * being talked to, how much is in flight on each socket, and how long
+     * each has been quiet. The dashboard a daemon needs when a site asks why
+     * it has forty connections open.
+     */
+    public List<ConnectionInfo> connections() {
+        List<ConnectionInfo> out = new ArrayList<>();
+        pool.snapshot().forEach((key, connections) -> {
+            for (XrdConnection connection : connections) {
+                out.add(new ConnectionInfo(key, connection.inFlight(),
+                        connection.openFiles(),
+                        java.util.concurrent.TimeUnit.NANOSECONDS
+                                .toMillis(connection.idleNanos())));
+            }
+        });
+        out.sort(java.util.Comparator.comparing(ConnectionInfo::serverKey)
+                .thenComparingInt(ConnectionInfo::inFlight));
+        return out;
+    }
+
+    /**
+     * Bring a session up to every server named, so the first request does not
+     * pay for a handshake, a login and a GSI exchange while a client waits.
+     *
+     * <p>Only {@code root://} URLs name a server that has a session; anything
+     * else is skipped. A server that will not answer is reported the way any
+     * connection failure is — by throwing — because a warm-up that half
+     * worked and said nothing is worse than one that says which server.
+     *
+     * @return the server keys that are now connected
+     */
+    public List<String> warmUp(List<String> urls) {
+        List<String> warmed = new ArrayList<>();
+        for (String url : urls) {
+            if (url == null || url.isBlank()) {
+                continue;
+            }
+            XrdUrl parsed;
+            try {
+                parsed = XrdUrl.parse(url);
+            } catch (XrdException e) {
+                continue;                       // not a URL with a session behind it
+            }
+            XrdConnection connection = pool.acquire(parsed);
+            if (!warmed.contains(connection.url().serverKey())) {
+                warmed.add(connection.url().serverKey());
+            }
+        }
+        return List.copyOf(warmed);
     }
 
     /** One operation, retried at whatever server the cluster points it to. */
@@ -74,18 +149,14 @@ public final class XrdClient implements Closeable {
         T run(XrdConnection connection, XrdUrl url);
     }
 
-    /** The connection to {@code url}'s server, brought up if there is not one. */
+    /**
+     * The connection to {@code url}'s server that this request should go on:
+     * one already brought up and with room, or a new one when the
+     * configuration allows it. Which of several is a matter for
+     * {@link ConnectionPool}; a caller sees only that it has one.
+     */
     public XrdConnection connection(XrdUrl url) {
-        XrdConnection existing = connections.get(url.serverKey());
-        if (existing != null && existing.isOpen()) {
-            return existing;
-        }
-        XrdConnection opened = XrdConnection.open(url, config);
-        XrdConnection raced = connections.put(url.serverKey(), opened);
-        if (raced != null && raced != opened) {
-            raced.close();
-        }
-        return opened;
+        return pool.acquire(url);
     }
 
     /**
@@ -413,6 +484,29 @@ public final class XrdClient implements Closeable {
         return open(XrdUrl.parse(url), options, mode);
     }
 
+    /**
+     * Open a file that lives at several places, and read it from whichever of
+     * them is answering.
+     *
+     * <p>A handle belongs to one server — the one that granted it — so a
+     * replica list is not something a {@link XrdFile} can hold. What a caller
+     * with a list actually wants is the file, wherever it is: a
+     * {@link ReplicaFile} opens the first replica that will have it, and
+     * moves the next read to another when a server stops answering.
+     */
+    public ReplicaFile openReplicas(List<String> urls) {
+        return ReplicaFile.open(this, urls);
+    }
+
+    /**
+     * The same, from one URL: ask its redirectors where the file lives
+     * ({@link #deepLocate}) and treat the data servers that answer as the
+     * replica list. With nothing to ask, the URL is the one place tried.
+     */
+    public ReplicaFile openReplicated(String url) {
+        return ReplicaFile.resolving(this, url);
+    }
+
     public XrdFile open(XrdUrl url, int options, int mode) {
         return execute(url, (connection, at) -> {
             OpenInfo info = Responses.parseOpen(
@@ -592,14 +686,11 @@ public final class XrdClient implements Closeable {
 
     @Override
     public void close() {
-        for (XrdConnection connection : connections.values()) {
-            connection.close();
-        }
-        connections.clear();
+        pool.close();
     }
 
     @Override
     public String toString() {
-        return "XrdClient" + connections.keySet();
+        return "XrdClient[" + pool + "]";
     }
 }

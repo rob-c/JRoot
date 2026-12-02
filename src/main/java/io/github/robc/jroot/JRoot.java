@@ -11,6 +11,7 @@ import java.nio.file.StandardOpenOption;
 import java.nio.file.attribute.FileTime;
 import java.nio.file.attribute.PosixFilePermission;
 import java.nio.file.attribute.UserDefinedFileAttributeView;
+import java.time.Duration;
 import java.util.ArrayList;
 import java.util.Comparator;
 import java.util.EnumSet;
@@ -29,9 +30,11 @@ import io.github.robc.jroot.http.WebDav;
 import io.github.robc.jroot.transfer.Sink;
 import io.github.robc.jroot.transfer.Source;
 import io.github.robc.jroot.transfer.Transfer;
+import io.github.robc.jroot.util.Trace;
 import io.github.robc.jroot.wire.Types.ChecksumInfo;
 import io.github.robc.jroot.wire.Types.DirEntry;
 import io.github.robc.jroot.wire.Types.FattrItem;
+import io.github.robc.jroot.wire.Types.LocationInfo;
 import io.github.robc.jroot.wire.Types.PrepareStatus;
 import io.github.robc.jroot.wire.Types.ReadVSegment;
 import io.github.robc.jroot.wire.Types.StatInfo;
@@ -403,6 +406,211 @@ public final class JRoot implements Closeable {
      * {@code kXR_offline} bit, which is the same question with a coarser
      * vocabulary: a file is online unless the server says it is not.
      */
+    /**
+     * Where a file can be read from, as URLs.
+     *
+     * <p>{@code kXR_locate} answers a manager with the data servers holding
+     * the file, and a federation is a tree of managers, so the answer worth
+     * having is what comes back from following it down —
+     * {@code XrdClient.deepLocate}. A {@code .meta4} URL is fetched and its
+     * replicas returned in the publisher's order instead. An HTTP URL has
+     * nothing to ask: it names itself.
+     *
+     * <p>This is the input a replica-holding read wants:
+     * {@code xrootd().openReplicas(replicasOf(url))}.
+     */
+    public List<String> replicasOf(String url) {
+        if (url == null || url.isBlank()) {
+            return List.of();
+        }
+        if (io.github.robc.jroot.transfer.Metalink.looksLikeOne(url)) {
+            List<String> fromMetalink = new ArrayList<>();
+            for (io.github.robc.jroot.transfer.Metalink.Entry entry
+                    : io.github.robc.jroot.transfer.Metalink.parse(read(url))) {
+                fromMetalink.addAll(entry.urls());
+            }
+            if (!fromMetalink.isEmpty()) {
+                return List.copyOf(fromMetalink);
+            }
+        }
+        if (transportOf(url) != Transport.XROOTD) {
+            return List.of(url);
+        }
+        List<String> out = new ArrayList<>();
+        try {
+            XrdUrl parsed = XrdUrl.parse(url);
+            for (LocationInfo location : xrootd().deepLocate(url)) {
+                if (location.isServer()) {
+                    out.add(parsed.at(location.address()).toString());
+                }
+            }
+        } catch (XrdException e) {
+            // No manager would answer; the URL itself is still somewhere.
+            Trace.debug(Trace.XROOTD, "no replicas of %s: %s", url, e.getMessage());
+        }
+        if (out.isEmpty()) {
+            out.add(url);
+        }
+        return List.copyOf(out);
+    }
+
+    /** What waiting for files to come online came to. */
+    public record Online(List<String> online, List<String> waiting, List<PrepareStatus> last) {
+
+        /** Whether every file asked about is readable now. */
+        public boolean complete() {
+            return waiting.isEmpty();
+        }
+    }
+
+    /**
+     * Make {@code urls} readable, waiting up to ten minutes for a tape to
+     * hand them over.
+     */
+    public Online ensureOnline(List<String> urls) {
+        return ensureOnline(urls, Duration.ofMinutes(10), Duration.ofSeconds(2));
+    }
+
+    /** The same, with the caller's own patience. */
+    public Online ensureOnline(List<String> urls, Duration timeout) {
+        return ensureOnline(urls, timeout, Duration.ofSeconds(2));
+    }
+
+    /** Whether a place to read from answered, and what it cost to find out. */
+    public record Readiness(String url, boolean ready, Duration took, String failure) {
+
+        @Override
+        public String toString() {
+            return (ready ? "ready " : "not ready ") + url + " in " + took.toMillis() + " ms"
+                    + (failure.isEmpty() ? "" : ": " + failure);
+        }
+    }
+
+    /**
+     * Ask every place named whether it is answering: the readiness check a
+     * service puts behind its {@code /readyz}, with the timing that turns
+     * "yes" into "yes, in 40 ms".
+     *
+     * <p>A file that is not there is an answer — the server is up, which is
+     * the question being asked — so only a failure to reach it counts against
+     * it. A {@code root://} sweep also leaves its sessions up, which is what
+     * keeps the first client after a restart from paying for the handshakes.
+     */
+    public List<Readiness> ready(List<String> urls) {
+        return ready(urls, Duration.ofMinutes(1));
+    }
+
+    /**
+     * The same, with an overall budget: once it is spent nothing more is
+     * tried, and what was not reached says so rather than pretending.
+     */
+    public List<Readiness> ready(List<String> urls, Duration budget) {
+        if (urls == null || urls.isEmpty()) {
+            return List.of();
+        }
+        long deadline = System.nanoTime() + Math.max(0, budget.toNanos());
+        List<Readiness> out = new ArrayList<>(urls.size());
+        for (String url : urls) {
+            if (url == null || url.isBlank()) {
+                continue;
+            }
+            if (System.nanoTime() > deadline) {
+                out.add(new Readiness(url, false, Duration.ZERO, "not checked within the budget"));
+                continue;
+            }
+            long started = System.nanoTime();
+            try {
+                statIfPresent(url);
+                out.add(new Readiness(url, true,
+                        Duration.ofNanos(System.nanoTime() - started), ""));
+            } catch (XrdException e) {
+                out.add(new Readiness(url, false,
+                        Duration.ofNanos(System.nanoTime() - started), e.getMessage()));
+            }
+        }
+        return List.copyOf(out);
+    }
+
+    /**
+     * Ask a site to bring files online and wait until it says they are, or
+     * until {@code timeout} runs out.
+     *
+     * <p>A cache in front of tape has one question it cannot answer for
+     * itself: the read it is about to serve will otherwise sit on a recall it
+     * never asked for. Staging first turns that into a wait with a deadline
+     * the caller chose, and {@code locality} answers it honestly for a file
+     * that was never on tape at all.
+     *
+     * <p>The statuses come back in the order they were asked about, so the two
+     * lists are subsets of the input, in that order.
+     */
+    public Online ensureOnline(List<String> urls, Duration timeout, Duration poll) {
+        if (urls == null || urls.isEmpty()) {
+            return new Online(List.of(), List.of(), List.of());
+        }
+        List<PrepareStatus> statuses = locality(urls);
+        List<String> waiting = notOnline(urls, statuses);
+        if (waiting.isEmpty()) {
+            return new Online(List.copyOf(urls), List.of(), statuses);
+        }
+        String handle = stage(waiting, "");
+        if (handle.isEmpty()) {
+            // Nothing to stage through — a local path, or a site that will not
+            // take a request. What stands is what locality said.
+            return new Online(online(urls, waiting), waiting, statuses);
+        }
+        long deadline = System.nanoTime() + Math.max(0, timeout.toNanos());
+        long pause = Math.max(1, poll.toMillis());
+        while (System.nanoTime() < deadline) {
+            try {
+                Thread.sleep(pause);
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+                break;
+            }
+            statuses = stageStatus(handle, waiting);
+            List<String> stillWaiting = notOnline(waiting, statuses);
+            if (stillWaiting.isEmpty()) {
+                return new Online(List.copyOf(urls), List.of(), statuses);
+            }
+            if (stillWaiting.size() == waiting.size()
+                    && statuses.stream().noneMatch(PrepareStatus::requested)) {
+                // The site has forgotten the request, so waiting longer is
+                // waiting for nothing.
+                waiting = stillWaiting;
+                break;
+            }
+            waiting = stillWaiting;
+        }
+        return new Online(online(urls, waiting), waiting, statuses);
+    }
+
+    /** Those of {@code urls} the statuses say are readable, in input order. */
+    private static List<String> online(List<String> urls, List<String> notOnline) {
+        List<String> out = new ArrayList<>(urls.size());
+        for (String url : urls) {
+            if (!notOnline.contains(url)) {
+                out.add(url);
+            }
+        }
+        return out;
+    }
+
+    /**
+     * Those of {@code urls} whose status says they are not readable yet. The
+     * statuses answer in request order; a site that answered fewer of them
+     * than it was asked about leaves the rest waiting rather than guessed at.
+     */
+    private static List<String> notOnline(List<String> urls, List<PrepareStatus> statuses) {
+        List<String> waiting = new ArrayList<>();
+        for (int i = 0; i < urls.size(); i++) {
+            if (i >= statuses.size() || !statuses.get(i).online()) {
+                waiting.add(urls.get(i));
+            }
+        }
+        return waiting;
+    }
+
     public List<PrepareStatus> locality(List<String> urls) {
         if (urls.isEmpty()) {
             return List.of();

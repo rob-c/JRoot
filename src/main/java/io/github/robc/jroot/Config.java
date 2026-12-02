@@ -43,6 +43,12 @@ public final class Config {
     private final String appName;
     private final String clientInfo;
     private final Duration recoveryWindow;
+    private final int maxConnectionsPerServer;
+    private final int streamsPerConnection;
+    private final Duration idleTimeout;
+    private final List<String> expectedServerNames;
+    private final io.github.robc.jroot.client.Activity activity;
+    private final Duration retryPause;
 
     private Config(Builder builder) {
         this.username = builder.username;
@@ -64,6 +70,12 @@ public final class Config {
         this.appName = builder.appName;
         this.clientInfo = builder.clientInfo;
         this.recoveryWindow = builder.recoveryWindow;
+        this.maxConnectionsPerServer = builder.maxConnectionsPerServer;
+        this.streamsPerConnection = builder.streamsPerConnection;
+        this.idleTimeout = builder.idleTimeout;
+        this.expectedServerNames = List.copyOf(builder.expectedServerNames);
+        this.activity = builder.activity;
+        this.retryPause = builder.retryPause;
     }
 
     /** The defaults: whatever the environment already says, and nothing else. */
@@ -239,6 +251,44 @@ public final class Config {
         return recoveryWindow;
     }
 
+    /** Connections one server key may have; one unless a pool was asked for. */
+    public int maxConnectionsPerServer() {
+        return maxConnectionsPerServer;
+    }
+
+    /** Requests in flight on one connection before another is opened. */
+    public int streamsPerConnection() {
+        return streamsPerConnection;
+    }
+
+    /** How long a connection with nothing in flight is kept; zero is for ever. */
+    public Duration idleTimeout() {
+        return idleTimeout;
+    }
+
+    /** Names the server certificate must carry, any one of which is enough. */
+    public List<String> expectedServerNames() {
+        return expectedServerNames;
+    }
+
+    /**
+     * Told about every request as it finishes, or {@code null} for nothing. A
+     * service counts what it caused; a command does not.
+     */
+    public io.github.robc.jroot.client.Activity activity() {
+        return activity;
+    }
+
+    /**
+     * How long to leave a server that has just dropped a session before
+     * opening it again. Two seconds is the reference client's manner; a
+     * service with a thousand clients in a queue wants shorter, and a site
+     * restarting its doors wants longer.
+     */
+    public Duration retryPause() {
+        return retryPause;
+    }
+
     public Config withUsername(String value) {
         return toBuilder().username(value).build();
     }
@@ -317,6 +367,76 @@ public final class Config {
         return toBuilder().recoveryWindow(value).build();
     }
 
+    /**
+     * How many TCP connections one server key may have, the connection a
+     * session is brought up on included. One — the default — is the
+     * behaviour of a client that opens a file and forgets about it; a daemon
+     * that keeps hundreds of files open against one server wants more, and a
+     * daemon that runs for weeks wants {@link #withIdleTimeout} alongside it.
+     */
+    public Config withMaxConnectionsPerServer(int value) {
+        return toBuilder().maxConnectionsPerServer(value).build();
+    }
+
+    /**
+     * How many requests may be in flight on one connection before another is
+     * opened for the same server, when more than one is allowed. The protocol
+     * multiplexes everything on one socket, so this is a limit on how much of
+     * one server's work a single thread of control should carry, not a
+     * protocol limit.
+     */
+    public Config withStreamsPerConnection(int value) {
+        return toBuilder().streamsPerConnection(value).build();
+    }
+
+    /**
+     * How long a connection with nothing in flight is kept before it is
+     * closed. Zero — the default — keeps it until the client is closed, which
+     * is right for a command that runs for seconds and wrong for a service
+     * that runs for weeks: a pool with no idle timeout holds a socket open
+     * against every server it has ever spoken to.
+     */
+    public Config withIdleTimeout(Duration value) {
+        return toBuilder().idleTimeout(value).build();
+    }
+
+    /**
+     * Names the server's certificate must carry, any one of which is enough:
+     * a subject common name or a {@code dNSName} / {@code iPAddress} subject
+     * alternative name, with a leading {@code *.} matching one label. Empty —
+     * the default — asks for no name check, which is the client's historical
+     * behaviour and is only right for a lab.
+     *
+     * <p>GSI's certificate exchange carries no hostname of its own, so a
+     * client that does not compare the name it dialled against the one the
+     * server proved it holds will accept a valid certificate for any host. A
+     * site whose door is an alias over several servers lists every name the
+     * alias resolves to, which is what the reference client accepts when it
+     * falls back to the reverse lookup of the address it connected to.
+     */
+    public Config withExpectedServerNames(List<String> value) {
+        return toBuilder().expectedServerNames(value).build();
+    }
+
+    public Config withExpectedServerName(String value) {
+        return toBuilder().expectedServerNames(List.of(value)).build();
+    }
+
+    /**
+     * A listener for every finished request: the per-origin accounting a
+     * service needs and a log line cannot give it. Called on the thread that
+     * completed the request, so it must be cheap and thread-safe.
+     */
+    public Config withActivity(io.github.robc.jroot.client.Activity value) {
+        return toBuilder().activity(value).build();
+    }
+
+    /** How long to leave a server that just dropped a session, before
+     *  {@link io.github.robc.jroot.client.XrdFile} opens it again. */
+    public Config withRetryPause(Duration value) {
+        return toBuilder().retryPause(value).build();
+    }
+
     /** This configuration, ready to be changed in more than one place at once. */
     public Builder toBuilder() {
         Builder builder = new Builder();
@@ -339,6 +459,12 @@ public final class Config {
         builder.appName = appName;
         builder.clientInfo = clientInfo;
         builder.recoveryWindow = recoveryWindow;
+        builder.maxConnectionsPerServer = maxConnectionsPerServer;
+        builder.streamsPerConnection = streamsPerConnection;
+        builder.idleTimeout = idleTimeout;
+        builder.expectedServerNames = expectedServerNames;
+        builder.activity = activity;
+        builder.retryPause = retryPause;
         return builder;
     }
 
@@ -368,6 +494,12 @@ public final class Config {
         private String appName = "";
         private String clientInfo = "";
         private Duration recoveryWindow = Duration.ofSeconds(60);
+        private int maxConnectionsPerServer = 1;
+        private int streamsPerConnection = 64;
+        private Duration idleTimeout = Duration.ZERO;
+        private List<String> expectedServerNames = List.of();
+        private io.github.robc.jroot.client.Activity activity;
+        private Duration retryPause = Duration.ofSeconds(2);
 
         public Builder username(String value) {
             this.username = value;
@@ -463,6 +595,42 @@ public final class Config {
          *  the same as not having one. */
         public Builder recoveryWindow(Duration value) {
             this.recoveryWindow = value == null || value.isNegative() ? Duration.ZERO : value;
+            return this;
+        }
+
+        /** At least one connection: a server that is not connected to cannot
+         *  answer. */
+        public Builder maxConnectionsPerServer(int value) {
+            this.maxConnectionsPerServer = Math.max(1, value);
+            return this;
+        }
+
+        public Builder streamsPerConnection(int value) {
+            this.streamsPerConnection = Math.max(1, value);
+            return this;
+        }
+
+        /** Negative is treated as zero: a timeout that has already passed
+         *  would close a connection the moment it was opened. */
+        public Builder idleTimeout(Duration value) {
+            this.idleTimeout = value == null || value.isNegative() ? Duration.ZERO : value;
+            return this;
+        }
+
+        public Builder expectedServerNames(List<String> value) {
+            this.expectedServerNames = value == null ? List.of() : List.copyOf(value);
+            return this;
+        }
+
+        public Builder activity(io.github.robc.jroot.client.Activity value) {
+            this.activity = value;
+            return this;
+        }
+
+        /** Zero is allowed: a caller that wants to try again at once, and
+         *  knows the retries are bounded by its own deadline. */
+        public Builder retryPause(Duration value) {
+            this.retryPause = value == null || value.isNegative() ? Duration.ZERO : value;
             return this;
         }
 
