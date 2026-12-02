@@ -84,13 +84,16 @@ class ConnectionPoolTest {
                     int which = i;
                     opened.add(workers.submit(() -> client.open(server.url("/data/" + which))));
                 }
-                assertTrue(arrived.await(20, TimeUnit.SECONDS),
-                        "three opens should have reached the server at once");
+                boolean allArrived = arrived.await(20, TimeUnit.SECONDS);
+                // Always let the server's handlers finish: a failed await that
+                // left three sessions blocked would turn a slow machine into a
+                // hang rather than a failure.
                 release.countDown();
                 for (Future<XrdFile> file : opened) {
-                    file.get(20, TimeUnit.SECONDS).close();
+                    file.get(30, TimeUnit.SECONDS).close();
                 }
                 workers.shutdownNow();
+                assertTrue(allArrived, "three opens should have reached the server at once");
             }
             assertEquals(3, server.accepted());
         }
@@ -108,14 +111,15 @@ class ConnectionPoolTest {
                     int which = i;
                     opened.add(workers.submit(() -> client.open(server.url("/data/" + which))));
                 }
-                assertTrue(arrived.await(20, TimeUnit.SECONDS));
+                boolean allArrived = arrived.await(20, TimeUnit.SECONDS);
                 // One connection is all the configuration allows, so the other
                 // two opens queue behind the first: release it in stages.
                 release.countDown();
                 for (Future<XrdFile> file : opened) {
-                    file.get(20, TimeUnit.SECONDS).close();
+                    file.get(30, TimeUnit.SECONDS).close();
                 }
                 workers.shutdownNow();
+                assertTrue(allArrived, "the first open should have reached the server");
             }
             assertEquals(1, server.accepted());
         }
