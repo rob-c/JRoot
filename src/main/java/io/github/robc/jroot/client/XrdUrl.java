@@ -93,6 +93,12 @@ public final class XrdUrl {
     }
 
     private static Endpoint endpoint(String authority, String url) {
+        if (authority.startsWith(":")) {
+            // ":1094" is a port with no host: a URL that reaches connect()
+            // with an empty host fails there with a message about DNS, which
+            // says nothing about what was typed.
+            throw new XrdException("\"" + url + "\" names no host");
+        }
         if (authority.startsWith("[")) {                 // [2001:db8::1]:1094
             int close = authority.indexOf(']');
             if (close < 0) {
